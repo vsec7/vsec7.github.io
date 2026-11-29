@@ -286,29 +286,16 @@
       function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 
       /* ---------- network ----------
-         Roblox's public API sends no CORS headers, so a static page cannot
-         call it directly. Requests go through public CORS relays, tried in
-         order until one answers with valid JSON. */
-      var RELAYS = [
-        function (url) { return "https://api.codetabs.com/v1/proxy?quest=" + encodeURIComponent(url); },
-        function (url) { return "https://api.allorigins.win/raw?url=" + encodeURIComponent(url); },
-        function (url) { return "https://r.jina.ai/" + url; },
-        function (url) { return "https://api.cors.lol/?url=" + encodeURIComponent(url); },
-        function (url) { return "https://corsproxy.io/?url=" + encodeURIComponent(url); }
-      ];
-
-      // Parse a relay response body: usually raw JSON, but some relays
-      // (Jina Reader) wrap it in a text preamble — extract the JSON object.
-      function parseRelayBody(text) {
-        try { return JSON.parse(text); } catch (e) { /* fall through */ }
-        var start = text.indexOf("{");
-        var end = text.lastIndexOf("}");
-        if (start !== -1 && end > start) {
-          try { return JSON.parse(text.slice(start, end + 1)); } catch (e) { /* fall through */ }
-        }
-        throw new Error("Bukan JSON");
+         Roblox API has no CORS, but roproxy.com mirrors it WITH
+         Access-Control-Allow-Origin: * — direct fetch, no generic relays. */
+      function toRoProxy(url) {
+        return String(url)
+          .replace("https://users.roblox.com", "https://users.roproxy.com")
+          .replace("https://avatar.roblox.com", "https://avatar.roproxy.com")
+          .replace("https://thumbnails.roblox.com", "https://thumbnails.roproxy.com")
+          .replace("https://economy.roblox.com", "https://economy.roproxy.com")
+          .replace("https://api.roblox.com", "https://users.roproxy.com");
       }
-
       function fetchWithTimeout(url, options, timeoutMs) {
         var ctrl = new AbortController();
         var t = setTimeout(function () { ctrl.abort(); }, timeoutMs || 15000);
@@ -322,42 +309,23 @@
           throw err;
         });
       }
-
-      // GET JSON via relay chain. Returns parsed JSON or null.
       function relayGet(url) {
-        var chain = Promise.reject(new Error("start"));
-        RELAYS.forEach(function (wrap) {
-          chain = chain.catch(function () {
-            return fetchWithTimeout(wrap(url), {}, 15000).then(function (res) {
-              if (!res.ok) throw new Error("HTTP " + res.status);
-              return res.text();
-            }).then(parseRelayBody);
-          });
-        });
-        return chain.catch(function () { return null; });
+        // legacy endpoint is not on roproxy: skip it, caller falls back to search
+        if (String(url).indexOf("get-by-username") !== -1) return Promise.resolve(null);
+        return fetchWithTimeout(toRoProxy(url), {}, 15000).then(function (res) {
+          if (!res.ok) throw new Error("HTTP " + res.status);
+          return res.json();
+        }).catch(function () { return null; });
       }
-
-      // POST JSON via relays that forward bodies; null if none worked.
       function relayPost(url, bodyObj) {
-        var body = JSON.stringify(bodyObj);
-        var attempts = [
-          "https://corsproxy.io/?url=" + encodeURIComponent(url),
-          "https://api.codetabs.com/v1/proxy?quest=" + encodeURIComponent(url)
-        ];
-        var chain = Promise.reject(new Error("start"));
-        attempts.forEach(function (u) {
-          chain = chain.catch(function () {
-            return fetchWithTimeout(u, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: body
-            }, 15000).then(function (res) {
-              if (!res.ok) throw new Error("HTTP " + res.status);
-              return res.text();
-            }).then(parseRelayBody);
-          });
-        });
-        return chain.catch(function () { return null; });
+        return fetchWithTimeout(toRoProxy(url), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(bodyObj)
+        }, 15000).then(function (res) {
+          if (!res.ok) throw new Error("HTTP " + res.status);
+          return res.json();
+        }).catch(function () { return null; });
       }
 
       function mapLimit(items, limit, fn) {
