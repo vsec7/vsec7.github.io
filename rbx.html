@@ -260,6 +260,7 @@
       </section>
 
       <section id="result" class="hidden" style="margin-top: 28px;"></section>
+      <section id="extra-section" class="hidden" style="margin-top: 32px;"></section>
 
       <section id="others-section" class="hidden" style="margin-top: 32px;">
         <h2 class="font-display" style="font-size: 17px; font-weight: 800; margin: 0;">Avatar lain yang pernah dicek</h2>
@@ -294,6 +295,7 @@
           .replace("https://avatar.roblox.com", "https://avatar.roproxy.com")
           .replace("https://thumbnails.roblox.com", "https://thumbnails.roproxy.com")
           .replace("https://economy.roblox.com", "https://economy.roproxy.com")
+          .replace("https://inventory.roblox.com", "https://inventory.roproxy.com")
           .replace("https://api.roblox.com", "https://users.roproxy.com");
       }
       function fetchWithTimeout(url, options, timeoutMs) {
@@ -536,7 +538,8 @@
         sort: "value-desc",
         itemSearch: "",
         history: [], // newest first, deduped by userId
-        checking: false
+        checking: false,
+        extra: { inv: null, invLoading: false, invProgress: "" }
       };
 
       var el = {
@@ -550,6 +553,7 @@
         historySection: document.getElementById("history-section"),
         historyGrid: document.getElementById("history-grid"),
         result: document.getElementById("result"),
+        extra: document.getElementById("extra-section"),
         othersSection: document.getElementById("others-section"),
         othersChips: document.getElementById("others-chips")
       };
@@ -749,6 +753,99 @@
         renderOthers();
       }
 
+
+      /* ---------- Scan Inventory ---------- */
+      var INV_TYPES = [[8,"Hat"],[41,"Hair"],[42,"Face Acc."],[43,"Neck"],[44,"Shoulder"],[45,"Front"],[46,"Back"],[47,"Waist"],[17,"Head"],[18,"Face"],[11,"Shirt"],[12,"Pants"],[2,"T-Shirt"],[19,"Gear"]];
+
+      function scanInventory(userId, onProgress) {
+        return relayGet("https://inventory.roblox.com/v1/users/" + userId + "/can-view-inventory").then(function (cv) {
+          if (cv && cv.canView === false) return { isPrivate: true, items: [], totalCopies: 0 };
+          var byId = {};
+          var totalCopies = 0;
+          var chain = Promise.resolve();
+          INV_TYPES.forEach(function (pair) {
+            chain = chain.then(function () {
+              onProgress("Memindai " + pair[1] + "…");
+              var cursor = null;
+              var pages = 0;
+              function nextPage() {
+                var url = "https://inventory.roblox.com/v2/users/" + userId + "/inventory/" + pair[0] + "?limit=100&sortOrder=Desc" + (cursor ? "&cursor=" + encodeURIComponent(cursor) : "");
+                return relayGet(url).then(function (data) {
+                  var list = (data && data.data) || [];
+                  list.forEach(function (it) {
+                    totalCopies++;
+                    if (byId[it.assetId]) { byId[it.assetId].count++; }
+                    else { byId[it.assetId] = { id: it.assetId, name: String(it.assetName || ("Item " + it.assetId)), type: pair[1], count: 1, thumb: null }; }
+                  });
+                  cursor = data && data.nextPageCursor;
+                  pages++;
+                  if (cursor && pages < 3) return nextPage();
+                  return null;
+                });
+              }
+              return nextPage();
+            });
+          });
+          return chain.then(function () {
+            var items = Object.keys(byId).map(function (k) { return byId[k]; });
+            onProgress("Mengambil thumbnail " + items.length + " item inventory…");
+            var jobs = [];
+            for (var i = 0; i < items.length; i += 100) {
+              (function (chunk) {
+                jobs.push(relayGet("https://thumbnails.roblox.com/v1/assets?assetIds=" + chunk.map(function (x) { return x.id; }).join(",") + "&returnPolicy=PlaceHolder&size=150x150&format=Png&isCircular=false").then(function (data) {
+                  var map = {};
+                  ((data && data.data) || []).forEach(function (e) { if (e && e.targetId) map[e.targetId] = e.imageUrl; });
+                  chunk.forEach(function (x) { x.thumb = map[x.id] || null; });
+                }));
+              })(items.slice(i, i + 100));
+            }
+            return Promise.all(jobs).then(function () {
+              items.sort(function (a, b) { return a.name.localeCompare(b.name); });
+              return { isPrivate: false, items: items, totalCopies: totalCopies };
+            });
+          });
+        });
+      }
+
+      function renderExtra() {
+        var ex = state.extra;
+        if (!state.result) { el.extra.classList.add("hidden"); el.extra.innerHTML = ""; return; }
+        var userId = state.result.profile.userId;
+        var html = '<div class="card">' +
+          '<h2 class="font-display" style="font-size:19px;font-weight:800;margin:0;">Scan Inventory</h2>' +
+          '<p style="color:var(--dim);font-size:14px;margin:6px 0 0;">Untuk @' + esc(state.result.profile.username) + ' — dipindai live dari API Roblox saat tombol ditekan.</p>' +
+          '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:14px;">' +
+            '<button type="button" class="btn-check font-display" id="btn-scan-inv" style="min-height:44px;padding:0 20px;font-size:15px;"' + (ex.invLoading ? " disabled" : "") + '>' + (ex.invLoading ? "Memindai…" : "🎒 Scan Inventory") + '</button>' +
+          '</div>' +
+          (ex.invLoading ? '<p style="color:var(--dim);font-size:14px;margin:12px 0 0;">' + esc(ex.invProgress || "Memindai inventory…") + '</p>' : "") +
+          '<div id="inv-wrap"></div>' +
+        '</div>';
+        el.extra.innerHTML = html;
+        el.extra.classList.remove("hidden");
+
+        if (ex.inv) {
+          var w = document.getElementById("inv-wrap");
+          if (ex.inv.isPrivate) {
+            w.innerHTML = '<div class="no-match" style="margin-top:16px;"><p class="font-display" style="font-weight:800;margin:0;">Inventory privat 🔒</p><p style="color:var(--dim);font-size:14px;margin:6px 0 0;">Pemilik akun mengatur inventory-nya tidak bisa dilihat publik.</p></div>';
+          } else {
+            w.innerHTML = '<p class="total-label">Inventory — ' + ex.inv.items.length + ' item unik · ' + ex.inv.totalCopies + ' total kopi</p>' +
+              '<div class="items-grid">' + ex.inv.items.map(function (it) {
+                return '<a class="item-card" href="https://www.roblox.com/catalog/' + it.id + '" target="_blank" rel="noreferrer">' +
+                  '<span class="thumb-wrap">' + (it.thumb ? '<img src="' + esc(it.thumb) + '" alt="" loading="lazy">' : '<span class="thumb-letter">' + esc(it.name.charAt(0)) + '</span>') +
+                  '<span class="thumb-badges"><span class="badge badge-type">' + esc(it.type) + '</span>' + (it.count > 1 ? '<span class="badge badge-limited">x' + it.count + '</span>' : "") + '</span></span>' +
+                  '<span class="item-body"><span class="item-name">' + esc(it.name) + '</span></span></a>';
+              }).join("") + '</div>' +
+              '<p class="footnote">Kategori yang dipindai: Hat, Hair, Face, aksesoris, Head, Shirt, Pants, T-Shirt &amp; Gear (maks. 300 item per kategori). Limited/RAP tidak dihitung di scan ini.</p>';
+          }
+        }
+        document.getElementById("btn-scan-inv").addEventListener("click", function () {
+          state.extra.invLoading = true; state.extra.invProgress = "Memulai scan inventory…"; renderExtra();
+          scanInventory(userId, function (msg) { state.extra.invProgress = msg; var b = document.getElementById("btn-scan-inv"); renderExtra(); }).then(function (inv) {
+            state.extra.inv = inv; state.extra.invLoading = false; renderExtra();
+          }).catch(function () { state.extra.invLoading = false; renderExtra(); });
+        });
+      }
+
       function renderHistory() {
         if (!state.history.length) { el.historySection.classList.add("hidden"); return; }
         if (state.result) { el.historySection.classList.add("hidden"); return; }
@@ -814,7 +911,9 @@
           state.itemSearch = "";
           state.sort = "value-desc";
           pushHistory(result);
+          state.extra = { inv: null, invLoading: false, invProgress: "" };
           renderResult();
+          renderExtra();
           renderHistory();
           el.result.scrollIntoView({ behavior: "smooth", block: "start" });
         }).catch(function (err) {
