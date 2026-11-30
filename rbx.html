@@ -309,23 +309,51 @@
           throw err;
         });
       }
+      // Cache GET responses 10 min in sessionStorage: repeat checks and
+      // items shared between avatars do not re-hit the API (main 429 saver).
+      function cacheGet(key) {
+        try {
+          var raw = sessionStorage.getItem("rbxcache:" + key);
+          if (!raw) return null;
+          var obj = JSON.parse(raw);
+          if (Date.now() - obj.t > 600000) return null;
+          return obj.v;
+        } catch (e) { return null; }
+      }
+      function cacheSet(key, val) {
+        try { sessionStorage.setItem("rbxcache:" + key, JSON.stringify({ t: Date.now(), v: val })); } catch (e) {}
+      }
+      // Fetch JSON with retry on 429 / 5xx: roproxy shares Roblox rate
+      // limits across all its users, so bursts 429 even at low volume.
+      // Back off 1.5s, 3s, 6s, 12s before giving up.
+      function fetchJsonRetry(url, options, attempt) {
+        return fetchWithTimeout(url, options, 15000).then(function (res) {
+          if (res.ok) return res.json();
+          if ((res.status === 429 || res.status >= 500) && attempt < 4) {
+            var wait = 1500 * Math.pow(2, attempt);
+            var reset = parseInt(res.headers.get("x-ratelimit-reset") || "", 10);
+            if (res.status === 429 && reset > 0 && reset <= 30) wait = Math.max(wait, reset * 1000);
+            return sleep(wait).then(function () { return fetchJsonRetry(url, options, attempt + 1); });
+          }
+          throw new Error("HTTP " + res.status);
+        });
+      }
       function relayGet(url) {
         // legacy endpoint is not on roproxy: skip it, caller falls back to search
         if (String(url).indexOf("get-by-username") !== -1) return Promise.resolve(null);
-        return fetchWithTimeout(toRoProxy(url), {}, 15000).then(function (res) {
-          if (!res.ok) throw new Error("HTTP " + res.status);
-          return res.json();
+        var cached = cacheGet(url);
+        if (cached !== null) return Promise.resolve(cached);
+        return fetchJsonRetry(toRoProxy(url), {}, 0).then(function (data) {
+          if (data !== null && data !== undefined) cacheSet(url, data);
+          return data;
         }).catch(function () { return null; });
       }
       function relayPost(url, bodyObj) {
-        return fetchWithTimeout(toRoProxy(url), {
+        return fetchJsonRetry(toRoProxy(url), {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(bodyObj)
-        }, 15000).then(function (res) {
-          if (!res.ok) throw new Error("HTTP " + res.status);
-          return res.json();
-        }).catch(function () { return null; });
+        }, 0).catch(function () { return null; });
       }
 
       function mapLimit(items, limit, fn) {
@@ -427,7 +455,7 @@
 
               var done = 0;
               setStep("Mengecek harga & status " + assets.length + " item satu per satu…");
-              return mapLimit(assets, 5, function (asset) {
+              return mapLimit(assets, 2, function (asset) {
                 return relayGet("https://economy.roblox.com/v2/assets/" + asset.id + "/details").then(function (details) {
                   var isLimited = !!(details && (details.IsLimited || details.IsLimitedUnique));
                   var rapPromise = isLimited
