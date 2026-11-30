@@ -539,7 +539,7 @@
         itemSearch: "",
         history: [], // newest first, deduped by userId
         checking: false,
-        extra: { inv: null, invLoading: false, invProgress: "" }
+        extra: { inv: null, invLoading: false, invProgress: "", invSort: "value-desc" }
       };
 
       var el = {
@@ -755,7 +755,15 @@
 
 
       /* ---------- Scan Inventory ---------- */
-      var INV_TYPES = [[8,"Hat"],[41,"Hair"],[42,"Face Acc."],[43,"Neck"],[44,"Shoulder"],[45,"Front"],[46,"Back"],[47,"Waist"],[17,"Head"],[18,"Face"],[11,"Shirt"],[12,"Pants"],[2,"T-Shirt"],[19,"Gear"]];
+      var INV_TYPES = [
+        [17,"Head"],[18,"Face"],[79,"Dynamic Head"],[78,"Mood"],
+        [8,"Hat"],[41,"Hair"],[42,"Face Acc."],[43,"Neck"],[44,"Shoulder"],[45,"Front"],[46,"Back"],[47,"Waist"],[76,"Eyebrow"],[77,"Eyelash"],
+        [2,"T-Shirt"],[11,"Shirt"],[12,"Pants"],
+        [64,"T-Shirt Acc."],[65,"Shirt Acc."],[66,"Pants Acc."],[67,"Jacket"],[68,"Sweater"],[69,"Shorts"],[70,"Left Shoe"],[71,"Right Shoe"],[72,"Dress/Skirt"],
+        [19,"Gear"],
+        [24,"Torso"],[25,"Right Arm"],[26,"Left Arm"],[27,"Left Leg"],[28,"Right Leg"],[29,"Package"],
+        [48,"Climb Anim."],[49,"Death Anim."],[50,"Fall Anim."],[51,"Idle Anim."],[52,"Jump Anim."],[53,"Run Anim."],[54,"Swim Anim."],[55,"Walk Anim."],[56,"Pose Anim."],[61,"Emote"]
+      ];
 
       function scanInventory(userId, onProgress) {
         return relayGet("https://inventory.roblox.com/v1/users/" + userId + "/can-view-inventory").then(function (cv) {
@@ -800,8 +808,36 @@
               })(items.slice(i, i + 100));
             }
             return Promise.all(jobs).then(function () {
-              items.sort(function (a, b) { return a.name.localeCompare(b.name); });
-              return { isPrivate: false, items: items, totalCopies: totalCopies };
+              // Price pass: economy details per unique item (cap 250, same as
+              // the Space version) with limited resale/RAP, cached + retried.
+              var priced = items.slice(0, 250);
+              var doneP = 0;
+              onProgress("Mengecek harga " + priced.length + " item inventory…");
+              return mapLimit(priced, 2, function (it) {
+                return relayGet("https://economy.roblox.com/v2/assets/" + it.id + "/details").then(function (d) {
+                  var isLim = !!(d && (d.IsLimited || d.IsLimitedUnique));
+                  var rapP = isLim ? relayGet("https://economy.roblox.com/v1/assets/" + it.id + "/resale-data") : Promise.resolve(null);
+                  return rapP.then(function (resale) {
+                    doneP++;
+                    if (doneP % 20 === 0) onProgress("Mengecek harga item inventory… " + doneP + " dari " + priced.length);
+                    var price = (d && typeof d.PriceInRobux === "number") ? d.PriceInRobux : null;
+                    var rap = (resale && typeof resale.recentAveragePrice === "number") ? resale.recentAveragePrice : null;
+                    var lowest = (d && d.CollectiblesItemDetails && typeof d.CollectiblesItemDetails.CollectibleLowestResalePrice === "number") ? d.CollectiblesItemDetails.CollectibleLowestResalePrice : null;
+                    it.price = price;
+                    it.isLimited = isLim;
+                    it.isLimitedUnique = !!(d && d.IsLimitedUnique);
+                    it.isOffsale = d ? !d.IsForSale : false;
+                    it.rap = rap;
+                    it.lowestResale = lowest;
+                    it.effectiveValue = isLim ? (lowest != null ? lowest : (rap != null ? rap : (price != null ? price : 0))) : (price != null ? price : 0);
+                    it.priceKnown = !!d;
+                    return it;
+                  });
+                });
+              }).then(function () {
+                items.forEach(function (it) { if (typeof it.effectiveValue !== "number") { it.effectiveValue = 0; it.priceKnown = false; } });
+                return { isPrivate: false, items: items, totalCopies: totalCopies, priceCapped: items.length > priced.length ? items.length - priced.length : 0 };
+              });
             });
           });
         });
@@ -828,14 +864,53 @@
           if (ex.inv.isPrivate) {
             w.innerHTML = '<div class="no-match" style="margin-top:16px;"><p class="font-display" style="font-weight:800;margin:0;">Inventory privat 🔒</p><p style="color:var(--dim);font-size:14px;margin:6px 0 0;">Pemilik akun mengatur inventory-nya tidak bisa dilihat publik.</p></div>';
           } else {
-            w.innerHTML = '<p class="total-label">Inventory — ' + ex.inv.items.length + ' item unik · ' + ex.inv.totalCopies + ' total kopi</p>' +
-              '<div class="items-grid">' + ex.inv.items.map(function (it) {
+            var invItems = ex.inv.items.slice();
+            var totValue = 0, totLimited = 0, totLimitedValue = 0, totOffsale = 0, totKnown = 0;
+            ex.inv.items.forEach(function (it) {
+              totValue += (it.effectiveValue || 0) * (it.count || 1);
+              if (it.priceKnown) totKnown++;
+              if (it.isLimited) { totLimited++; totLimitedValue += (it.effectiveValue || 0) * (it.count || 1); }
+              if (it.isOffsale) totOffsale++;
+            });
+            if (ex.invSort === "value-desc") invItems.sort(function (a, b) { return (b.effectiveValue || 0) - (a.effectiveValue || 0); });
+            else if (ex.invSort === "value-asc") invItems.sort(function (a, b) { return (a.effectiveValue || 0) - (b.effectiveValue || 0); });
+            else if (ex.invSort === "count-desc") invItems.sort(function (a, b) { return (b.count || 1) - (a.count || 1); });
+            else invItems.sort(function (a, b) { return a.name.localeCompare(b.name); });
+            w.innerHTML =
+              '<p class="total-label">Total nilai inventory</p>' +
+              '<p class="total-value font-display tnum">' + robuxIcon(30) + " " + fmt(totValue) + '</p>' +
+              '<p class="total-note">Dari ' + totKnown + ' item yang harganya diketahui' + (ex.inv.priceCapped ? " · " + ex.inv.priceCapped + " item belum dicek harganya (batas 250 scan ini)" : "") + '. Limited dihitung dari resale termurah / RAP, dikali jumlah kopi.</p>' +
+              '<div class="stats-grid">' +
+                '<div class="stat"><p class="lab">Item unik</p><p class="val tnum">' + ex.inv.items.length + '</p></div>' +
+                '<div class="stat"><p class="lab">Total kopi</p><p class="val tnum">' + ex.inv.totalCopies + '</p></div>' +
+                '<div class="stat"><p class="lab">Limited</p><p class="val tnum">' + totLimited + '</p></div>' +
+                '<div class="stat"><p class="lab">Nilai Limited</p><p class="val tnum">' + fmt(totLimitedValue) + '</p></div>' +
+                '<div class="stat"><p class="lab">Offsale</p><p class="val tnum">' + totOffsale + '</p></div>' +
+              '</div>' +
+              '<div class="tools-row"><label class="sr-only" for="inv-sort">Urutkan inventory</label>' +
+              '<select id="inv-sort">' +
+                '<option value="value-desc"' + (ex.invSort === "value-desc" ? " selected" : "") + '>Termahal dulu</option>' +
+                '<option value="value-asc"' + (ex.invSort === "value-asc" ? " selected" : "") + '>Termurah dulu</option>' +
+                '<option value="name"' + (ex.invSort === "name" ? " selected" : "") + '>Nama A–Z</option>' +
+                '<option value="count-desc"' + (ex.invSort === "count-desc" ? " selected" : "") + '>Kopi terbanyak</option>' +
+              '</select></div>' +
+              '<div class="items-grid">' + invItems.map(function (it) {
+                var badges = '<span class="badge badge-type">' + esc(it.type) + '</span>' +
+                  (it.isLimitedUnique ? '<span class="badge badge-limitedu">Limited U</span>' : (it.isLimited ? '<span class="badge badge-limited">Limited</span>' : "")) +
+                  (it.isOffsale ? '<span class="badge badge-offsale">Offsale</span>' : "") +
+                  (it.count > 1 ? '<span class="badge badge-limited">x' + it.count + '</span>' : "");
+                var priceHtml = it.priceKnown
+                  ? '<span class="item-price tnum">' + robuxIcon(15) + " " + fmt(it.effectiveValue) + (it.count > 1 ? ' <span style="font-size:12px;color:var(--dim);">× ' + it.count + " = " + fmt(it.effectiveValue * it.count) + "</span>" : "") + '</span>' +
+                    (it.isLimited && it.rap != null ? '<span class="item-resale">RAP <b>' + fmt(it.rap) + "</b></span>" : "")
+                  : '<span class="item-price unknown">Harga tidak tersedia</span>';
                 return '<a class="item-card" href="https://www.roblox.com/catalog/' + it.id + '" target="_blank" rel="noreferrer">' +
                   '<span class="thumb-wrap">' + (it.thumb ? '<img src="' + esc(it.thumb) + '" alt="" loading="lazy">' : '<span class="thumb-letter">' + esc(it.name.charAt(0)) + '</span>') +
-                  '<span class="thumb-badges"><span class="badge badge-type">' + esc(it.type) + '</span>' + (it.count > 1 ? '<span class="badge badge-limited">x' + it.count + '</span>' : "") + '</span></span>' +
-                  '<span class="item-body"><span class="item-name">' + esc(it.name) + '</span></span></a>';
+                  '<span class="thumb-badges">' + badges + '</span></span>' +
+                  '<span class="item-body"><span class="item-name">' + esc(it.name) + '</span>' + priceHtml + '</span></a>';
               }).join("") + '</div>' +
-              '<p class="footnote">Kategori yang dipindai: Hat, Hair, Face, aksesoris, Head, Shirt, Pants, T-Shirt &amp; Gear (maks. 300 item per kategori). Limited/RAP tidak dihitung di scan ini.</p>';
+              '<p class="footnote">Kategori yang dipindai: Head, Face, Dynamic Head, Mood, semua Accessories (Hat, Hair, Face/Neck/Shoulder/Front/Back/Waist, Eyebrow, Eyelash), Clothing klasik (T-Shirt, Shirt, Pants), Layered Clothing (Jacket, Sweater, Shorts, Shoes, Dress, aksesoris baju), Gear, Body &amp; Package (Torso, Arms, Legs), dan Animasi/Emote (maks. 300 item per kategori, harga dicek untuk 250 item unik pertama).</p>';
+            var invSortEl = document.getElementById("inv-sort");
+            if (invSortEl) invSortEl.addEventListener("change", function () { state.extra.invSort = this.value; renderExtra(); });
           }
         }
         document.getElementById("btn-scan-inv").addEventListener("click", function () {
@@ -911,7 +986,7 @@
           state.itemSearch = "";
           state.sort = "value-desc";
           pushHistory(result);
-          state.extra = { inv: null, invLoading: false, invProgress: "" };
+          state.extra = { inv: null, invLoading: false, invProgress: "", invSort: "value-desc" };
           renderResult();
           renderExtra();
           renderHistory();
