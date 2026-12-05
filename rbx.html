@@ -558,7 +558,7 @@
         itemSearch: "",
         history: [], // newest first, deduped by userId
         checking: false,
-        extra: { inv: null, invLoading: false, invProgress: "", invSort: "value-desc" }
+        extra: { inv: null, invLoading: false, invProgress: "", invSort: "value-desc", invFilter: "all" }
       };
 
       var el = {
@@ -806,7 +806,7 @@
                   });
                   cursor = data && data.nextPageCursor;
                   pages++;
-                  if (cursor && pages < 3) return nextPage();
+                  if (cursor && pages < 10) return nextPage();
                   return null;
                 });
               }
@@ -827,12 +827,13 @@
               })(items.slice(i, i + 100));
             }
             return Promise.all(jobs).then(function () {
-              // Price pass: economy details per unique item (cap 250, same as
-              // the Space version) with limited resale/RAP, cached + retried.
-              var priced = items.slice(0, 250);
+              // Price pass: economy details for EVERY unique item (safety cap
+              // 2000) with limited resale/RAP, cached + retried. The user's own
+              // worker lane makes a full pass feasible.
+              var priced = items.slice(0, 2000);
               var doneP = 0;
               onProgress("Mengecek harga " + priced.length + " item inventory…");
-              return mapLimit(priced, 2, function (it) {
+              return mapLimit(priced, PROXY_MODE === "worker" ? 4 : 2, function (it) {
                 return relayGet("https://economy.roblox.com/v2/assets/" + it.id + "/details").then(function (d) {
                   var isLim = !!(d && (d.IsLimited || d.IsLimitedUnique));
                   var rapP = isLim ? relayGet("https://economy.roblox.com/v1/assets/" + it.id + "/resale-data") : Promise.resolve(null);
@@ -846,6 +847,7 @@
                     it.isLimited = isLim;
                     it.isLimitedUnique = !!(d && d.IsLimitedUnique);
                     it.isOffsale = d ? !d.IsForSale : false;
+                    it.isForSale = d ? !!d.IsForSale : false;
                     it.rap = rap;
                     it.lowestResale = lowest;
                     it.effectiveValue = isLim ? (lowest != null ? lowest : (rap != null ? rap : (price != null ? price : 0))) : (price != null ? price : 0);
@@ -891,6 +893,18 @@
               if (it.isLimited) { totLimited++; totLimitedValue += (it.effectiveValue || 0) * (it.count || 1); }
               if (it.isOffsale) totOffsale++;
             });
+            var cntLimited = 0, cntOffsale = 0, cntOnsale = 0, cntFree = 0;
+            ex.inv.items.forEach(function (it) {
+              if (it.isLimited) cntLimited++;
+              else if (it.isOffsale) cntOffsale++;
+              if (it.isForSale && !it.isLimited) cntOnsale++;
+              if (it.priceKnown && it.price === 0 && !it.isLimited) cntFree++;
+            });
+            var invFilter = ex.invFilter || "all";
+            if (invFilter === "limited") invItems = invItems.filter(function (i) { return i.isLimited; });
+            else if (invFilter === "offsale") invItems = invItems.filter(function (i) { return i.isOffsale && !i.isLimited; });
+            else if (invFilter === "onsale") invItems = invItems.filter(function (i) { return i.isForSale && !i.isLimited; });
+            else if (invFilter === "free") invItems = invItems.filter(function (i) { return i.priceKnown && i.price === 0 && !i.isLimited; });
             if (ex.invSort === "value-desc") invItems.sort(function (a, b) { return (b.effectiveValue || 0) - (a.effectiveValue || 0); });
             else if (ex.invSort === "value-asc") invItems.sort(function (a, b) { return (a.effectiveValue || 0) - (b.effectiveValue || 0); });
             else if (ex.invSort === "count-desc") invItems.sort(function (a, b) { return (b.count || 1) - (a.count || 1); });
@@ -898,7 +912,7 @@
             w.innerHTML =
               '<p class="total-label">Total nilai inventory</p>' +
               '<p class="total-value font-display tnum">' + robuxIcon(30) + " " + fmt(totValue) + '</p>' +
-              '<p class="total-note">Dari ' + totKnown + ' item yang harganya diketahui' + (ex.inv.priceCapped ? " · " + ex.inv.priceCapped + " item belum dicek harganya (batas 250 scan ini)" : "") + '. Limited dihitung dari resale termurah / RAP, dikali jumlah kopi.</p>' +
+              '<p class="total-note">Dari ' + totKnown + ' item yang harganya diketahui' + (ex.inv.priceCapped ? " · " + ex.inv.priceCapped + " item belum dicek harganya (batas aman 2000 scan ini)" : "") + '. Limited dihitung dari resale termurah / RAP, dikali jumlah kopi.</p>' +
               '<div class="stats-grid">' +
                 '<div class="stat"><p class="lab">Item unik</p><p class="val tnum">' + ex.inv.items.length + '</p></div>' +
                 '<div class="stat"><p class="lab">Total kopi</p><p class="val tnum">' + ex.inv.totalCopies + '</p></div>' +
@@ -906,6 +920,12 @@
                 '<div class="stat"><p class="lab">Nilai Limited</p><p class="val tnum">' + fmt(totLimitedValue) + '</p></div>' +
                 '<div class="stat"><p class="lab">Offsale</p><p class="val tnum">' + totOffsale + '</p></div>' +
               '</div>' +
+              '<div class="filters" style="margin-top:16px;">' +
+                [["all", "Semua", ex.inv.items.length], ["limited", "Limited", cntLimited], ["offsale", "Offsale", cntOffsale], ["onsale", "Dijual", cntOnsale], ["free", "Gratis", cntFree]].map(function (f) {
+                  return '<button type="button" class="filter-btn font-display' + (invFilter === f[0] ? " active" : "") + '" data-invfilter="' + f[0] + '">' + f[1] + " (" + f[2] + ")</button>";
+                }).join("") +
+              '</div>' +
+              (invItems.length ? "" : '<div class="no-match" style="margin-top:14px;"><p class="font-display" style="font-weight:800;margin:0;">Tidak ada item pada filter ini</p></div>') +
               '<div class="tools-row"><label class="sr-only" for="inv-sort">Urutkan inventory</label>' +
               '<select id="inv-sort">' +
                 '<option value="value-desc"' + (ex.invSort === "value-desc" ? " selected" : "") + '>Termahal dulu</option>' +
@@ -927,9 +947,12 @@
                   '<span class="thumb-badges">' + badges + '</span></span>' +
                   '<span class="item-body"><span class="item-name">' + esc(it.name) + '</span>' + priceHtml + '</span></a>';
               }).join("") + '</div>' +
-              '<p class="footnote">Kategori yang dipindai: Head, Face, Dynamic Head, Mood, semua Accessories (Hat, Hair, Face/Neck/Shoulder/Front/Back/Waist, Eyebrow, Eyelash), Clothing klasik (T-Shirt, Shirt, Pants), Layered Clothing (Jacket, Sweater, Shorts, Shoes, Dress, aksesoris baju), Gear, Body &amp; Package (Torso, Arms, Legs), dan Animasi/Emote (maks. 300 item per kategori, harga dicek untuk 250 item unik pertama).</p>';
+              '<p class="footnote">Kategori yang dipindai: Head, Face, Dynamic Head, Mood, semua Accessories (Hat, Hair, Face/Neck/Shoulder/Front/Back/Waist, Eyebrow, Eyelash), Clothing klasik (T-Shirt, Shirt, Pants), Layered Clothing (Jacket, Sweater, Shorts, Shoes, Dress, aksesoris baju), Gear, Body &amp; Package (Torso, Arms, Legs), dan Animasi/Emote (maks. 1.000 item per kategori, harga dicek untuk SEMUA item unik — batas aman 2.000).</p>';
             var invSortEl = document.getElementById("inv-sort");
             if (invSortEl) invSortEl.addEventListener("change", function () { state.extra.invSort = this.value; renderExtra(); });
+            w.querySelectorAll("[data-invfilter]").forEach(function (b) {
+              b.addEventListener("click", function () { state.extra.invFilter = this.getAttribute("data-invfilter"); renderExtra(); });
+            });
           }
         }
         document.getElementById("btn-scan-inv").addEventListener("click", function () {
@@ -1005,7 +1028,7 @@
           state.itemSearch = "";
           state.sort = "value-desc";
           pushHistory(result);
-          state.extra = { inv: null, invLoading: false, invProgress: "", invSort: "value-desc" };
+          state.extra = { inv: null, invLoading: false, invProgress: "", invSort: "value-desc", invFilter: "all" };
           renderResult();
           renderExtra();
           renderHistory();
