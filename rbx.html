@@ -221,7 +221,7 @@
         <form id="search-form" novalidate>
           <div class="search-row">
             <label class="sr-only" for="query">Username atau User ID Roblox</label>
-            <input id="query" name="query" placeholder="Username atau User ID, mis. builderman"
+            <input id="query" name="query" placeholder="Username atau User ID, mis. dissec7ion"
               autocomplete="off" autocapitalize="off" spellcheck="false" />
             <button type="submit" class="btn-check font-display" id="btn-check">Cek Avatar</button>
           </div>
@@ -230,7 +230,7 @@
 
         <div class="chips">
           <span>Coba cepat:</span>
-          <button type="button" class="chip" data-quick="builderman">@builderman</button>
+          <button type="button" class="chip" data-quick="dissec7ion">@dissec7ion</button>
           <button type="button" class="chip" data-quick="Roblox">@Roblox</button>
         </div>
 
@@ -289,7 +289,15 @@
       /* ---------- network ----------
          Roblox API has no CORS, but roproxy.com mirrors it WITH
          Access-Control-Allow-Origin: * — direct fetch, no generic relays. */
+      // Proxy mode: "roproxy" = public mirror (shared limits, can be slow).
+      // "worker" = your own Cloudflare Worker (see worker.js) — dedicated
+      // lane, much faster. Deploy the worker, put its URL here, flip mode.
+      var PROXY_MODE = "worker";
+      var WORKER_BASE = "https://rbx.eissacath.workers.dev";
       function toRoProxy(url) {
+        if (PROXY_MODE === "worker" && WORKER_BASE) {
+          return String(url).replace(/^https:\/\/([a-z]+)\.roblox\.com/, WORKER_BASE.replace(/\/$/, "") + "/$1.roblox.com");
+        }
         return String(url)
           .replace("https://users.roblox.com", "https://users.roproxy.com")
           .replace("https://avatar.roblox.com", "https://avatar.roproxy.com")
@@ -328,9 +336,20 @@
       // Fetch JSON with retry on 429 / 5xx: roproxy shares Roblox rate
       // limits across all its users, so bursts 429 even at low volume.
       // Back off 1.5s, 3s, 6s, 12s before giving up.
+      // roproxy sometimes answers HTTP 200 with an empty error body
+      // ({"errors":[{"code":0,"message":""}]}) instead of real data —
+      // treat that as a failed request so it gets retried, never cached.
+      function isErrBody(data) {
+        return !!(data && Array.isArray(data.errors) && data.errors.length > 0 && data.data === undefined && data.id === undefined);
+      }
       function fetchJsonRetry(url, options, attempt) {
         return fetchWithTimeout(url, options, 15000).then(function (res) {
-          if (res.ok) return res.json();
+          if (res.ok) return res.json().then(function (data) {
+            if (isErrBody(data) && attempt < 4) {
+              return sleep(1200 * Math.pow(2, attempt)).then(function () { return fetchJsonRetry(url, options, attempt + 1); });
+            }
+            return data;
+          });
           if ((res.status === 429 || res.status >= 500) && attempt < 4) {
             var wait = 1500 * Math.pow(2, attempt);
             var reset = parseInt(res.headers.get("x-ratelimit-reset") || "", 10);
@@ -346,7 +365,7 @@
         var cached = cacheGet(url);
         if (cached !== null) return Promise.resolve(cached);
         return fetchJsonRetry(toRoProxy(url), {}, 0).then(function (data) {
-          if (data !== null && data !== undefined) cacheSet(url, data);
+          if (data !== null && data !== undefined && !isErrBody(data)) cacheSet(url, data);
           return data;
         }).catch(function () { return null; });
       }
